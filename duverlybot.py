@@ -98,7 +98,7 @@ MOTORES_TIPO_FRANCHESCO = ["FRANCHESCO", "FRIURUS DATA"]
 # Para activarlo: quita el "#" de la primera línea y borra la línea "= None".
 # TXT_GHOSTOPS   = "DF VIP"
 TXT_GHOSTOPS   = None
-TXT_KIMICO     = "KIMICO DOX"  # nombre EXACTO del grupo/chat (sin contener texto extra)
+TXT_KIMICO     = "K1m1c0 D0xx"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 TXT_XSDOX      = "XS DOX VIP"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 # Proveedores que funcionan igual que Kimico (mismos comandos y mismo filtrado)
 MOTORES_TIPO_KIMICO = ["KIMICO", "XS DOX VIP"]
