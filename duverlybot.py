@@ -1,6 +1,6 @@
 import telebot
 from telebot import apihelper
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 apihelper.ENABLE_MIDDLEWARE = True
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -14,6 +14,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import time
 import io
+import tempfile
 import requests
 
 # --- SERVIDOR WEB DE SALUD PARA RENDER ---
@@ -147,6 +148,10 @@ id_north_bot  = None
 id_xsdox      = None
 
 control_operaciones = {}
+# Solo en /denuncias un proveedor puede mandar varios PDF: su parte se cierra
+# cuando pasan estos segundos sin que envíe otro. En los demás comandos manda
+# uno solo y se cierra al recibirlo.
+ESPERA_MAS_PDF = 25
 pdf_recibido_por_operacion = {}
 imagenes_procesadas_recientes = []
 
@@ -251,14 +256,30 @@ async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
     if not es_primera and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
-async def enviar_rq(motor, entidad, comando, op_data):
-    """Envía la consulta RQ y guarda el id del mensaje para reconocer la
-    respuesta del proveedor aunque no mencione la placa."""
+async def enviar_consulta(op_data, motor, entidad, texto):
+    """Envía el comando al proveedor y guarda el id del mensaje, para
+    reconocer sus respuestas aunque no mencionen la placa."""
     try:
-        enviado = await client.send_message(entidad, f"{comando} {op_data['placa']}")
-        op_data["rq_ids"][motor] = enviado.id
+        enviado = await client.send_message(entidad, texto)
+        op_data.setdefault("ids_enviados", {}).setdefault(motor, set()).add(enviado.id)
     except Exception as e:
-        print(f"❌ Error al enviar {comando} a {motor}: {e}")
+        print(f"❌ Error al enviar {texto} a {motor}: {e}")
+
+def nombre_como_reporte(nombre):
+    """DENUNCIA_X.pdf -> REPORTE_X.pdf y DENUNCIAS_X.pdf -> REPORTES_X.pdf,
+    respetando mayúsculas y minúsculas."""
+    def cambiar(m):
+        palabra = m.group(0)
+        if palabra.isupper(): return "REPORTE"
+        return "Reporte" if palabra[0].isupper() else "reporte"
+    return re.sub("denuncia", cambiar, nombre, flags=re.IGNORECASE)
+
+async def cerrar_motor_tras_pdf(clave_operacion, op_data, motor):
+    """Cierra la parte del proveedor solo si ya no manda más PDF."""
+    recibidos = op_data["docs"][motor]
+    await asyncio.sleep(ESPERA_MAS_PDF)
+    if op_data["docs"][motor] == recibidos and control_operaciones.get(clave_operacion) is op_data:
+        verificar_y_marcar_respuesta(clave_operacion, motor)
 
 def procesar_respuesta_rq(clave_operacion, motor, texto):
     """Respuestas de /rq que no son PDF: avisa si no se encontró o si el
@@ -291,7 +312,7 @@ def procesar_respuesta_rq(clave_operacion, motor, texto):
 def avisar_rq_sin_respuesta(op_data):
     """Al cerrar un /rq, avisa qué proveedores no contestaron."""
     lineas = [f"⚠️ <b>{motor}</b>: no respondió" for motor, listo in op_data["motores"].items()
-              if not listo and motor_activo(motor) and motor not in op_data["rq_respondieron"]]
+              if not listo and motor_activo(motor) and motor not in op_data["rq_respondieron"] and motor not in op_data.get("docs", {})]
     if not lineas:
         return
     try:
@@ -304,7 +325,7 @@ def avisar_proveedores_sin_tive(op_data):
     contestaron nada claro, para que ninguno se quede callado."""
     lineas = []
     for motor, listo in op_data["motores"].items():
-        if listo or motor == "FRIURUS PLA" or motor in op_data["con_botones"] or not motor_activo(motor):
+        if listo or motor == "FRIURUS PLA" or motor in op_data["con_botones"] or motor in op_data.get("docs", {}) or not motor_activo(motor):
             continue
         lineas.append(f"⚠️ <b>{motor}</b>: no entregó la TIVE (sin respuesta clara)")
     if not lineas:
@@ -357,6 +378,14 @@ async def timeout_seguridad_operacion(clave_operacion, segundos=90):
     # este temporizador no debe cortar la consulta nueva.
     op_original = control_operaciones.get(clave_operacion)
     await asyncio.sleep(segundos)
+    # En /denuncias, si están llegando varios PDF se espera a que terminen (con un tope)
+    for _ in range(8 if op_original and op_original["origen"] == "DENUNCIAS" else 0):
+        recibidos = sum(op_original.get("docs", {}).values())
+        if not recibidos or control_operaciones.get(clave_operacion) is not op_original:
+            break
+        await asyncio.sleep(ESPERA_MAS_PDF)
+        if sum(op_original["docs"].values()) == recibidos:
+            break
     if op_original is not None and control_operaciones.get(clave_operacion) is op_original:
         print(f"⏱️ [TIME-OUT] Forzando liberación de [{clave_operacion}] ({segundos}s).")
         liberar_operacion_de_memoria(clave_operacion)
@@ -413,7 +442,7 @@ def recibir_orden_imagenes(message):
             "motores": {"NORTH DATA": False}
         }
         if loop_principal:
-            asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/pla {placa}"), loop_principal)
+            asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "NORTH DATA", entidad_north_bot, f"/pla {placa}"), loop_principal)
             asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
 @bot.message_handler(commands=['tive'])
@@ -452,17 +481,17 @@ def recibir_orden_tive_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_franchesco, f"/tive {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/tive {placa}"), loop_principal)
     if entidad_friurus:
         asyncio.run_coroutine_threadsafe(flujo_friurus_tive(placa, control_operaciones[clave_operacion]), loop_principal)
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/tive {placa}"), loop_principal)
 
     if entidad_xsdox:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/tive {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "XS DOX VIP", entidad_xsdox, f"/tive {placa}"), loop_principal)
 
     if entidad_north_bot:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/tive {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "NORTH DATA", entidad_north_bot, f"/tive {placa}"), loop_principal)
 
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
@@ -500,17 +529,17 @@ def recibir_orden_boleta_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_franchesco, f"/boi {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/boi {placa}"), loop_principal)
     if entidad_friurus:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_friurus, f"/bolif {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRIURUS DATA", entidad_friurus, f"/bolif {placa}"), loop_principal)
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/boi {placa}"), loop_principal)
 
     if entidad_xsdox:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/boleta {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "XS DOX VIP", entidad_xsdox, f"/boleta {placa}"), loop_principal)
 
     if entidad_north_bot:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/bol {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "NORTH DATA", entidad_north_bot, f"/bol {placa}"), loop_principal)
 
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
@@ -546,9 +575,9 @@ def recibir_orden_partidadni_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_franchesco, f"/propdf {dni}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/propdf {dni}"), loop_principal)
     if entidad_friurus:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_friurus, f"/propdf {dni}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRIURUS DATA", entidad_friurus, f"/propdf {dni}"), loop_principal)
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/propdf {dni}"), loop_principal)
 
@@ -589,9 +618,9 @@ def recibir_orden_nombre_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_franchesco, f"/nm {nombre_formateado}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/nm {nombre_formateado}"), loop_principal)
     if entidad_friurus:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_friurus, f"/nm {nombre_formateado}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRIURUS DATA", entidad_friurus, f"/nm {nombre_formateado}"), loop_principal)
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/nm {nombre_formateado}"), loop_principal)
 
@@ -629,9 +658,9 @@ def recibir_orden_denuncias_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_franchesco, f"/denpla {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/denpla {placa}"), loop_principal)
     if entidad_friurus:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_friurus, f"/denp {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRIURUS DATA", entidad_friurus, f"/denp {placa}"), loop_principal)
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/denunv {placa}"), loop_principal)
 
@@ -661,7 +690,6 @@ def recibir_orden_rq_global(message):
         "placa": placa,
         "origen": "RQ",
         "chat_id": message.chat.id,
-        "rq_ids": {},                # id del mensaje enviado a cada proveedor
         "rq_respondieron": set(),    # proveedores que ya contestaron algo
         "msg_carga": msg_carga,
         "motores": {
@@ -671,9 +699,9 @@ def recibir_orden_rq_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(enviar_rq("FRANCHESCO", entidad_franchesco, "/rqv", control_operaciones[clave_operacion]), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/rqv {placa}"), loop_principal)
     if entidad_xsdox:
-        asyncio.run_coroutine_threadsafe(enviar_rq("XS DOX VIP", entidad_xsdox, "/rqpla", control_operaciones[clave_operacion]), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "XS DOX VIP", entidad_xsdox, f"/rqpla {placa}"), loop_principal)
 
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
@@ -887,11 +915,28 @@ def responder_clicks_botones(call):
 
             asyncio.run_coroutine_threadsafe(presionar_boton_remoto(), loop_principal)
 
+def quitar_partida2_del_menu():
+    """Telegram guarda la lista que aparece al escribir "/". Quita de ahí
+    /partida2 y deja /partida, sin tocar los demás comandos."""
+    try:
+        actuales = bot.get_my_commands()
+        if not any(c.command == "partida2" for c in actuales):
+            return
+        nuevos = [c for c in actuales if c.command != "partida2"]
+        if not any(c.command == "partida" for c in nuevos):
+            nuevos.append(BotCommand("partida", "Partida SUNARP completa (PDF)"))
+        bot.set_my_commands(nuevos)
+        print("📋 /partida2 eliminado de la lista de comandos de Telegram.")
+    except Exception as e:
+        print(f"⚠️ No se pudo actualizar la lista de comandos: {e}")
+
 def arrancar_bot_padre():
     try:
         bot.remove_webhook()
     except Exception as e:
         print(f"⚠️ Aviso Webhook: {e}")
+
+    quitar_partida2_del_menu()
 
     while True:
         try:
@@ -954,10 +999,19 @@ async def main():
                     es_pla_friurus = True
                     break
 
-        # ¿Es la respuesta directa a una consulta /rq?
+        # ¿Es la respuesta directa a un comando que envió este bot?
         if id_respondido and not op_encontrada:
             for clave, op_data in list(control_operaciones.items()):
-                if op_data.get("rq_ids", {}).get(origen_texto) == id_respondido:
+                if id_respondido in op_data.get("ids_enviados", {}).get(origen_texto, ()):
+                    op_encontrada = clave
+                    placa_detectada = op_data["placa"]
+                    break
+
+        # ¿Es parte de un grupo de archivos (álbum) ya reconocido?
+        id_album = event.message.grouped_id
+        if id_album and not op_encontrada:
+            for clave, op_data in list(control_operaciones.items()):
+                if (origen_texto, id_album) in op_data.get("albumes", ()):
                     op_encontrada = clave
                     placa_detectada = op_data["placa"]
                     break
@@ -1007,12 +1061,14 @@ async def main():
                             break
 
         if not op_encontrada:
-            if origen_texto == "FRIURUS DATA" and event.message.media:
-                print("ℹ️ [FRIURUS] Imagen/archivo ignorado: no menciona la placa ni responde a una consulta.")
+            if event.message.media:
+                print(f"ℹ️ [{origen_texto}] Imagen/archivo ignorado: no menciona la placa ni responde a una consulta.")
             return
 
         # Imagen de /pla en Friurus (durante /tive)
         op_actual = control_operaciones.get(op_encontrada)
+        if op_actual and id_album:
+            op_actual.setdefault("albumes", set()).add((origen_texto, id_album))
         if origen_texto == "FRIURUS DATA" and op_actual and op_actual["origen"] == "TIVE" and event.message.media:
             texto_plano = texto_a_buscar.replace("-", "").replace("_", "").replace(" ", "").replace("|", "")
             if not es_pla_friurus:
@@ -1043,20 +1099,36 @@ async def main():
                     nombre_original = attr.file_name
                     break
 
+            if op_actual["origen"] == "DENUNCIAS":
+                nombre_original = nombre_como_reporte(nombre_original)
+
             pdf_recibido_por_operacion[op_encontrada] = True
+            docs = op_actual.setdefault("docs", {})
+            docs[origen_texto] = docs.get(origen_texto, 0) + 1
 
-            ruta = await event.message.download_media(file=nombre_original)
-            tipo_identificador = "👤 DNI" if control_operaciones[op_encontrada]["origen"] == "PARTIDADNI" else "🏁 Placa/Partida"
+            tipo_identificador = "👤 DNI" if op_actual["origen"] == "PARTIDADNI" else "🏁 Placa/Partida"
             caption_personalizado = f"📄 <b>Resultado ({origen_texto}):</b>\n{tipo_identificador}: <code>{placa_detectada}</code>"
+            chat_destino = op_actual.get("chat_id", chat_id_hugo)
 
-            with open(ruta, 'rb') as doc:
-                bot.send_document(chat_id_hugo, doc, caption=caption_personalizado, parse_mode="HTML")
+            # Carpeta propia por archivo: varios PDF pueden llamarse igual
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as carpeta:
+                for intento in range(3):
+                    try:
+                        ruta = await event.message.download_media(file=os.path.join(carpeta, os.path.basename(nombre_original)))
+                        with open(ruta, 'rb') as doc:
+                            bot.send_document(chat_destino, doc, caption=caption_personalizado, parse_mode="HTML")
+                        break
+                    except Exception as e:
+                        print(f"❌ Error al entregar {nombre_original} (intento {intento + 1}): {e}")
+                        if intento < 2:
+                            await asyncio.sleep(4)
+                else:
+                    bot.send_message(chat_destino, f"⚠️ {origen_texto} envió un PDF de {placa_detectada}, pero no pude reenviarlo. Revísalo en su grupo.")
 
-            if os.path.exists(ruta):
-                try: os.remove(ruta)
-                except Exception: pass
-
-            verificar_y_marcar_respuesta(op_encontrada, origen_texto)
+            if op_actual["origen"] == "DENUNCIAS":
+                asyncio.run_coroutine_threadsafe(cerrar_motor_tras_pdf(op_encontrada, op_actual, origen_texto), loop_principal)
+            elif control_operaciones.get(op_encontrada) is op_actual:
+                verificar_y_marcar_respuesta(op_encontrada, origen_texto)
             return
 
         # Entrega de Fotos
@@ -1092,8 +1164,13 @@ async def main():
             if comando_origen == "TIVE" and origen_texto in ["NORTH DATA"] + MOTORES_TIPO_FRANCHESCO:
                 return
 
-            if origen_texto in MOTORES_TIPO_FRANCHESCO and comando_origen in ["BOLETA", "DENUNCIAS"]:
-                verificar_y_marcar_respuesta(op_encontrada, origen_texto)
+            if origen_texto in MOTORES_TIPO_FRANCHESCO and comando_origen in ["BOLETA", "DENUNCIAS", "PARTIDADNI"]:
+                # Solo una foto de "no se encontró" cierra su parte; las demás
+                # (ej. "cargando") no, porque sus PDF pueden estar por llegar.
+                if any(err in caption_normalizada for err in PALABRAS_SIN_TIVE):
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
+                    if origen_texto not in op_actual.get("docs", {}):
+                        verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
             ruta_img = await event.message.download_media(file=f"{placa_detectada}.jpg")
@@ -1146,6 +1223,8 @@ async def main():
                             except Exception: pass
 
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información{' de la placa (/pla)' if es_pla_friurus else ''}.", parse_mode="HTML")
+                    if motor_respuesta in op_actual.get("docs", {}):
+                        return  # ya mandó algún PDF: se cierra solo cuando deje de enviar
                     verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
                     return
 
@@ -1287,6 +1366,9 @@ async def main():
             # Si ofreció botones en /tive, se sigue esperando el PDF que se pida
             op_final = control_operaciones.get(op_encontrada)
             if op_final and motor_respuesta in op_final.get("con_botones", ()):
+                return
+            # En estos comandos el resultado son PDF: un texto no cierra la parte
+            if comando_origen in ["BOLETA", "DENUNCIAS", "PARTIDADNI"]:
                 return
             verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
 
