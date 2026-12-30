@@ -61,7 +61,7 @@ def normalizar_unicode(texto):
     texto = unicodedata.normalize('NFKD', texto)
     return texto.translate(_TABLA_VERSALITAS)
 
-CAMPOS_KIMICO_PERMITIDOS = {"placa", "npartida", "oficina", "nombre", "doc", "fprop"}
+CAMPOS_XSDOX_PERMITIDOS = {"placa", "npartida", "oficina", "nombre", "doc", "fprop"}
 
 def _limpiar_clave_campo(campo):
     campo = campo.lower().strip()
@@ -69,9 +69,9 @@ def _limpiar_clave_campo(campo):
         campo = campo.replace(viejo, nuevo)
     return re.sub(r'[^a-z0-9]', '', campo)
 
-def filtrar_campos_kimico(texto):
-    """De la respuesta completa de Kimico (que trae muchos campos), deja
-    solo los campos en CAMPOS_KIMICO_PERMITIDOS, en su orden original, y
+def filtrar_campos_xsdox(texto):
+    """De la respuesta completa de XS DOX (que trae muchos campos), deja
+    solo los campos en CAMPOS_XSDOX_PERMITIDOS, en su orden original, y
     envuelve el valor en <code> para que se pueda copiar con un toque."""
     lineas_filtradas = []
     for linea in texto.split('\n'):
@@ -79,7 +79,7 @@ def filtrar_campos_kimico(texto):
         if not match:
             continue
         campo = match.group(1).strip()
-        if _limpiar_clave_campo(campo) not in CAMPOS_KIMICO_PERMITIDOS:
+        if _limpiar_clave_campo(campo) not in CAMPOS_XSDOX_PERMITIDOS:
             continue
         valor = html.escape(match.group(2).strip().strip('`').strip())
         campo_escapado = html.escape(campo)
@@ -98,14 +98,11 @@ MOTORES_TIPO_FRANCHESCO = ["FRANCHESCO", "FRIURUS DATA"]
 # Para activarlo: quita el "#" de la primera línea y borra la línea "= None".
 # TXT_GHOSTOPS   = "DF VIP"
 TXT_GHOSTOPS   = None
-TXT_KIMICO     = "KIMICO DOX"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 TXT_XSDOX      = "XS DOX VIP"  # nombre EXACTO del grupo/chat (sin contener texto extra)
-# Proveedores que funcionan igual que Kimico (mismos comandos y mismo filtrado)
-MOTORES_TIPO_KIMICO = ["KIMICO", "XS DOX VIP"]
 
 USER_NORTH_BOT = "northdatabasicbot"
 
-# Frases con las que North Data, Kimico y XS DOX avisan que no hay TIVE
+# Frases con las que North Data y XS DOX avisan que no hay TIVE
 PALABRAS_SIN_TIVE = [
     "NO SE HAN ENCONTRADO", "NOT FOUND", "NO SE ENCONTRO", "NO SE ENCONTRARON", "NO ENCONTRAD",
     "NO SE HALLARON", "NO SE HALLO", "SIN RESULTADOS", "SIN REGISTROS", "SIN INFORMACI",
@@ -141,14 +138,12 @@ entidad_franchesco = None
 entidad_friurus    = None
 entidad_ghostops   = None
 entidad_north_bot  = None
-entidad_kimico     = None
 entidad_xsdox      = None
 
 id_franchesco = None
 id_friurus    = None
 id_ghostops   = None
 id_north_bot  = None
-id_kimico     = None
 id_xsdox      = None
 
 control_operaciones = {}
@@ -156,8 +151,8 @@ pdf_recibido_por_operacion = {}
 imagenes_procesadas_recientes = []
 
 async def mapear_motores_por_id():
-    global entidad_franchesco, entidad_friurus, entidad_ghostops, entidad_north_bot, entidad_kimico, entidad_xsdox
-    global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_kimico, id_xsdox
+    global entidad_franchesco, entidad_friurus, entidad_ghostops, entidad_north_bot, entidad_xsdox
+    global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_xsdox
 
     if not client.is_connected():
         await client.connect()
@@ -186,11 +181,6 @@ async def mapear_motores_por_id():
                 entidad_ghostops = dialog.input_entity
                 id_ghostops = dialog.id
                 print(f"🎯 ID DF VIP [GRUPO 08] Fijado: {id_ghostops} ({dialog.name})")
-
-            elif nombre_chat_upper == TXT_KIMICO and not entidad_kimico:
-                entidad_kimico = dialog.input_entity
-                id_kimico = dialog.id
-                print(f"🎯 ID KIMICO DOX Fijado: {id_kimico} ({dialog.name})")
 
             elif nombre_chat_upper == TXT_XSDOX and not entidad_xsdox:
                 entidad_xsdox = dialog.input_entity
@@ -380,7 +370,6 @@ def motor_activo(nombre_motor):
         "FRIURUS DATA": entidad_friurus,
         "FRIURUS PLA": entidad_friurus,
         "NORTH DATA": entidad_north_bot,
-        "KIMICO": entidad_kimico,
         "XS DOX VIP": entidad_xsdox,
     }
     return entidades.get(nombre_motor, True) is not None
@@ -430,7 +419,7 @@ def recibir_orden_imagenes(message):
 @bot.message_handler(commands=['tive'])
 def recibir_orden_tive_global(message):
     global chat_id_hugo, loop_principal, control_operaciones
-    global entidad_ghostops, entidad_franchesco, entidad_north_bot, entidad_kimico
+    global entidad_ghostops, entidad_franchesco, entidad_north_bot
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
@@ -458,7 +447,6 @@ def recibir_orden_tive_global(message):
             "FRIURUS DATA": False,
             "FRIURUS PLA": False,   # imagen de /pla en Friurus
             "NORTH DATA": False,
-            "KIMICO": False,
             "XS DOX VIP": False
         }
     }
@@ -470,12 +458,8 @@ def recibir_orden_tive_global(message):
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/tive {placa}"), loop_principal)
 
-    # Kimico y XS DOX VIP: /tive (PDF de la TIVE)
-    for entidad_k in (entidad_kimico, entidad_xsdox):
-        if entidad_k:
-            # --- /pla DESACTIVADO TEMPORALMENTE (no está funcionando) ---
-            # asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/pla {placa}"), loop_principal)
-            asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/tive {placa}"), loop_principal)
+    if entidad_xsdox:
+        asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/tive {placa}"), loop_principal)
 
     if entidad_north_bot:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/tive {placa}"), loop_principal)
@@ -485,7 +469,7 @@ def recibir_orden_tive_global(message):
 @bot.message_handler(commands=['boleta'])
 def recibir_orden_boleta_global(message):
     global chat_id_hugo, loop_principal, control_operaciones
-    global entidad_ghostops, entidad_franchesco, entidad_north_bot, entidad_kimico
+    global entidad_ghostops, entidad_franchesco, entidad_north_bot
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
@@ -511,7 +495,6 @@ def recibir_orden_boleta_global(message):
             "FRANCHESCO": False,
             "FRIURUS DATA": False,
             "NORTH DATA": False,
-            "KIMICO": False,
             "XS DOX VIP": False
         }
     }
@@ -523,8 +506,6 @@ def recibir_orden_boleta_global(message):
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/boi {placa}"), loop_principal)
 
-    if entidad_kimico:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_kimico, f"/boleta {placa}"), loop_principal)
     if entidad_xsdox:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/boleta {placa}"), loop_principal)
 
@@ -928,7 +909,7 @@ def arrancar_bot_padre():
 # --- CLIENTE ASÍNCRONO TELETHON ---
 async def main():
     global loop_principal, control_operaciones
-    global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_kimico, id_xsdox
+    global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_xsdox
     loop_principal = asyncio.get_running_loop()
 
     await mapear_motores_por_id()
@@ -936,7 +917,7 @@ async def main():
     @client.on(events.NewMessage())
     async def escuchador_global_mensajes(event):
         global chat_id_hugo, control_operaciones
-        global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_kimico, id_xsdox
+        global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_xsdox
 
         chat_actual_id = event.chat_id
         if not chat_id_hugo or not control_operaciones:
@@ -947,7 +928,6 @@ async def main():
         elif id_friurus and chat_actual_id == id_friurus: origen_texto = "FRIURUS DATA"
         elif id_ghostops and chat_actual_id == id_ghostops: origen_texto = "DF VIP"
         elif id_north_bot and chat_actual_id == id_north_bot: origen_texto = "NORTH DATA"
-        elif id_kimico and chat_actual_id == id_kimico: origen_texto = "KIMICO"
         elif id_xsdox and chat_actual_id == id_xsdox: origen_texto = "XS DOX VIP"
 
         if origen_texto == "DESCONOCIDO": return
@@ -1008,7 +988,7 @@ async def main():
                         else:
                             continue
 
-                    if origen_texto in ["NORTH DATA"] + MOTORES_TIPO_KIMICO:
+                    if origen_texto in ["NORTH DATA", "XS DOX VIP"]:
                         if op_data["origen"] in ["TIVE", "BOLETA", "RQ"]:
                             op_encontrada = clave
                             placa_detectada = op_data["placa"]
@@ -1080,7 +1060,7 @@ async def main():
             return
 
         # Entrega de Fotos
-        elif event.message.media and event.message.photo and origen_texto in ["FRANCHESCO", "FRIURUS DATA", "NORTH DATA", "KIMICO", "XS DOX VIP"]:
+        elif event.message.media and event.message.photo and origen_texto in ["FRANCHESCO", "FRIURUS DATA", "NORTH DATA", "XS DOX VIP"]:
             comando_origen = control_operaciones[op_encontrada]["origen"]
             caption_proveedor = event.message.message if event.message.message else ""
 
@@ -1239,25 +1219,22 @@ async def main():
                 else:
                     return
 
-            if origen_texto in MOTORES_TIPO_KIMICO:
-                es_error_kimico = any(err in texto_grupo for err in ["NO SE ENCONTRÓ", "NO SE ENCONTRO", "SIN RESULTADOS", "ERROR", "NO EXISTE"])
+            if origen_texto == "XS DOX VIP":
+                es_error_xsdox = any(err in texto_grupo for err in ["NO SE ENCONTRÓ", "NO SE ENCONTRO", "SIN RESULTADOS", "ERROR", "NO EXISTE"])
                 if comando_origen == "TIVE" and any(err in texto_grupo for err in PALABRAS_SIN_TIVE):
-                    es_error_kimico = True
+                    es_error_xsdox = True
                 msg_carga = control_operaciones[op_encontrada].get("msg_carga")
 
-                if es_error_kimico:
+                if es_error_xsdox:
                     if msg_carga:
                         try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                         except Exception: pass
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
-                    # Mientras /pla esté desactivado, en /tive solo se envía un
-                    # comando, así que el error de Kimico sí cierra su parte.
-                    # (Si se reactiva /pla, volver a poner: if comando_origen != "TIVE":)
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                     return
 
                 texto_original = normalizar_unicode(event.message.text)
-                campos_filtrados = filtrar_campos_kimico(texto_original)
+                campos_filtrados = filtrar_campos_xsdox(texto_original)
                 if not campos_filtrados:
                     return
 
