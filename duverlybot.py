@@ -261,14 +261,53 @@ async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
     if not es_primera and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
-async def enviar_rq_franchesco(placa, op_data):
-    """Guarda el id del mensaje para reconocer la respuesta de Franchesco
-    aunque no mencione la placa."""
+async def enviar_rq(motor, entidad, comando, op_data):
+    """Envía la consulta RQ y guarda el id del mensaje para reconocer la
+    respuesta del proveedor aunque no mencione la placa."""
     try:
-        enviado = await client.send_message(entidad_franchesco, f"/rqv {placa}")
-        op_data["franchesco_rq_id"] = enviado.id
+        enviado = await client.send_message(entidad, f"{comando} {op_data['placa']}")
+        op_data["rq_ids"][motor] = enviado.id
     except Exception as e:
-        print(f"❌ Error al enviar /rqv a Franchesco: {e}")
+        print(f"❌ Error al enviar {comando} a {motor}: {e}")
+
+def procesar_respuesta_rq(clave_operacion, motor, texto):
+    """Respuestas de /rq que no son PDF: avisa si no se encontró o si el
+    proveedor falló. Cualquier otro texto se reenvía y se sigue esperando el PDF."""
+    op_data = control_operaciones[clave_operacion]
+    texto = (texto or "").strip()
+    texto_norm = normalizar_unicode(texto).upper()
+    if not texto or texto.startswith("/"):
+        return
+
+    fallas = ["ANTI-SPAM", "ERROR", "NO FUE EXITOSA", "NO DISPONIBLE"]
+    no_hay = [p for p in PALABRAS_SIN_TIVE if p not in fallas] + ["NO TIENE", "NO PRESENTA", "SIN REQUISITORIA", "SIN REQUERIMIENTO"]
+    carga = ["CARGANDO", "BUSCANDO", "CONSULTANDO", "PROCESANDO", "ESPERE", "ESPERA", "UN MOMENTO", "OBTENIENDO", "SOLICITUD RECIBIDA"]
+
+    if any(p in texto_norm for p in no_hay):
+        estado, cerrar = "❌ No se encontró información.", True
+    elif any(p in texto_norm for p in fallas):
+        estado, cerrar = "⚠️ El proveedor falló. Esto NO significa que no tenga RQ: vuelve a consultar.", True
+    elif any(p in texto_norm for p in carga):
+        return
+    else:
+        estado, cerrar = "ℹ️ Respondió con texto:", False
+
+    op_data["rq_respondieron"].add(motor)
+    # Se incluye lo que dijo el proveedor para poder comprobarlo
+    bot.send_message(op_data["chat_id"], f"📢 <b>Respuesta de [{motor}]:</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n{estado}\n\n<i>{html.escape(texto[:1500])}</i>", parse_mode="HTML")
+    if cerrar:
+        verificar_y_marcar_respuesta(clave_operacion, motor)
+
+def avisar_rq_sin_respuesta(op_data):
+    """Al cerrar un /rq, avisa qué proveedores no contestaron."""
+    lineas = [f"⚠️ <b>{motor}</b>: no respondió" for motor, listo in op_data["motores"].items()
+              if not listo and motor_activo(motor) and motor not in op_data["rq_respondieron"]]
+    if not lineas:
+        return
+    try:
+        bot.send_message(op_data["chat_id"], f"📢 <b>RQ sin respuesta</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n" + "\n".join(lineas) + "\n\nEsto NO significa que no tenga RQ: vuelve a consultar.", parse_mode="HTML")
+    except Exception as e:
+        print(f"⚠️ No se pudo enviar el aviso de RQ sin respuesta: {e}")
 
 def avisar_proveedores_sin_tive(op_data):
     """Al cerrar un /tive, avisa en un solo mensaje qué proveedores no
@@ -308,6 +347,8 @@ def liberar_operacion_de_memoria(clave_operacion):
         del control_operaciones[clave_operacion]
         if op_data["origen"] == "TIVE":
             avisar_proveedores_sin_tive(op_data)
+        elif op_data["origen"] == "RQ":
+            avisar_rq_sin_respuesta(op_data)
         print(f"🧹 [MEMORIA] Operación [{clave_operacion}] liberada.")
 
     if clave_operacion in pdf_recibido_por_operacion:
@@ -638,6 +679,9 @@ def recibir_orden_rq_global(message):
     control_operaciones[clave_operacion] = {
         "placa": placa,
         "origen": "RQ",
+        "chat_id": message.chat.id,
+        "rq_ids": {},                # id del mensaje enviado a cada proveedor
+        "rq_respondieron": set(),    # proveedores que ya contestaron algo
         "msg_carga": msg_carga,
         "motores": {
             "FRANCHESCO": False,
@@ -646,9 +690,9 @@ def recibir_orden_rq_global(message):
     }
 
     if entidad_franchesco:
-        asyncio.run_coroutine_threadsafe(enviar_rq_franchesco(placa, control_operaciones[clave_operacion]), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_rq("FRANCHESCO", entidad_franchesco, "/rqv", control_operaciones[clave_operacion]), loop_principal)
     if entidad_xsdox:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/rqpla {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(enviar_rq("XS DOX VIP", entidad_xsdox, "/rqpla", control_operaciones[clave_operacion]), loop_principal)
 
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
@@ -930,10 +974,10 @@ async def main():
                     es_pla_friurus = True
                     break
 
-        # ¿Es la respuesta directa al /rqv que se envió a Franchesco?
-        if origen_texto == "FRANCHESCO" and id_respondido:
+        # ¿Es la respuesta directa a una consulta /rq?
+        if id_respondido and not op_encontrada:
             for clave, op_data in list(control_operaciones.items()):
-                if op_data.get("franchesco_rq_id") == id_respondido:
+                if op_data.get("rq_ids", {}).get(origen_texto) == id_respondido:
                     op_encontrada = clave
                     placa_detectada = op_data["placa"]
                     break
@@ -949,6 +993,10 @@ async def main():
         if not op_encontrada:
             for clave, op_data in list(control_operaciones.items()):
                 if origen_texto in op_data["motores"] and not op_data["motores"][origen_texto]:
+                    # En /rq no se aceptan respuestas dirigidas a otra persona del grupo
+                    if op_data["origen"] == "RQ" and id_respondido:
+                        continue
+
                     if op_data["origen"] == "NOMBRE":
                         if texto_a_buscar.strip().startswith("/"):
                             continue
@@ -999,6 +1047,13 @@ async def main():
                     return
                 if tipo_archivo.startswith("video/"):
                     return  # animación de "cargando"
+
+        # Respuestas de /rq: el PDF sigue abajo; lo demás se resuelve aquí
+        if op_actual and op_actual["origen"] == "RQ":
+            documento = event.message.document
+            if not documento or (documento.mime_type or "").startswith(("video/", "image/")):
+                procesar_respuesta_rq(op_encontrada, origen_texto, event.message.message)
+                return
 
         # Entrega de Documentos (PDF)
         if event.message.media and event.message.document:
@@ -1061,13 +1116,6 @@ async def main():
                 verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
-            texto_foto = None
-            if comando_origen == "RQ":
-                if any(c in caption_normalizada for c in ["CARGANDO", "BUSCANDO", "CONSULTANDO", "PROCESANDO", "ESPERE", "OBTENIENDO"]):
-                    return
-                # En RQ el resultado puede venir escrito junto a la foto
-                texto_foto = f"📢 Respuesta de [{origen_texto}]:\n🏁 Placa: {placa_detectada}\n\n{caption_proveedor}"[:1000]
-
             ruta_img = await event.message.download_media(file=f"{placa_detectada}.jpg")
             try:
                 msg_carga = control_operaciones[op_encontrada].get("msg_carga")
@@ -1076,7 +1124,7 @@ async def main():
                     except Exception: pass
 
                 with open(ruta_img, 'rb') as foto_enviar:
-                    bot.send_photo(chat_id_hugo, foto_enviar, caption=texto_foto)
+                    bot.send_photo(chat_id_hugo, foto_enviar)
             except Exception as e:
                 print(f"❌ Error al enviar foto: {e}")
 
