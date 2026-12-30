@@ -261,6 +261,15 @@ async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
     if not es_primera and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
+async def enviar_rq_franchesco(placa, op_data):
+    """Guarda el id del mensaje para reconocer la respuesta de Franchesco
+    aunque no mencione la placa."""
+    try:
+        enviado = await client.send_message(entidad_franchesco, f"/rqv {placa}")
+        op_data["franchesco_rq_id"] = enviado.id
+    except Exception as e:
+        print(f"❌ Error al enviar /rqv a Franchesco: {e}")
+
 def avisar_proveedores_sin_tive(op_data):
     """Al cerrar un /tive, avisa en un solo mensaje qué proveedores no
     contestaron nada claro, para que ninguno se quede callado."""
@@ -609,7 +618,7 @@ def recibir_orden_denuncias_global(message):
 @bot.message_handler(commands=['rq'])
 def recibir_orden_rq_global(message):
     global chat_id_hugo, loop_principal, control_operaciones
-    global entidad_north_bot, entidad_kimico
+    global entidad_franchesco, entidad_xsdox
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
@@ -631,17 +640,13 @@ def recibir_orden_rq_global(message):
         "origen": "RQ",
         "msg_carga": msg_carga,
         "motores": {
-            "NORTH DATA": False,
-            "KIMICO": False,
+            "FRANCHESCO": False,
             "XS DOX VIP": False
         }
     }
 
-    if entidad_north_bot:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/rqpla {placa}"), loop_principal)
-
-    if entidad_kimico:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_kimico, f"/rqpla {placa}"), loop_principal)
+    if entidad_franchesco:
+        asyncio.run_coroutine_threadsafe(enviar_rq_franchesco(placa, control_operaciones[clave_operacion]), loop_principal)
     if entidad_xsdox:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/rqpla {placa}"), loop_principal)
 
@@ -925,6 +930,14 @@ async def main():
                     es_pla_friurus = True
                     break
 
+        # ¿Es la respuesta directa al /rqv que se envió a Franchesco?
+        if origen_texto == "FRANCHESCO" and id_respondido:
+            for clave, op_data in list(control_operaciones.items()):
+                if op_data.get("franchesco_rq_id") == id_respondido:
+                    op_encontrada = clave
+                    placa_detectada = op_data["placa"]
+                    break
+
         for clave, op_data in list(control_operaciones.items()):
             if op_encontrada: break
             if op_data["placa"] in texto_a_buscar.replace("-", "").replace("_", "").replace(" ", "").replace("|", ""):
@@ -1048,6 +1061,13 @@ async def main():
                 verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
+            texto_foto = None
+            if comando_origen == "RQ":
+                if any(c in caption_normalizada for c in ["CARGANDO", "BUSCANDO", "CONSULTANDO", "PROCESANDO", "ESPERE", "OBTENIENDO"]):
+                    return
+                # En RQ el resultado puede venir escrito junto a la foto
+                texto_foto = f"📢 Respuesta de [{origen_texto}]:\n🏁 Placa: {placa_detectada}\n\n{caption_proveedor}"[:1000]
+
             ruta_img = await event.message.download_media(file=f"{placa_detectada}.jpg")
             try:
                 msg_carga = control_operaciones[op_encontrada].get("msg_carga")
@@ -1056,7 +1076,7 @@ async def main():
                     except Exception: pass
 
                 with open(ruta_img, 'rb') as foto_enviar:
-                    bot.send_photo(chat_id_hugo, foto_enviar)
+                    bot.send_photo(chat_id_hugo, foto_enviar, caption=texto_foto)
             except Exception as e:
                 print(f"❌ Error al enviar foto: {e}")
 
@@ -1072,7 +1092,7 @@ async def main():
             # Un texto que responde a /pla no debe cerrar la parte de /tive
             motor_respuesta = "FRIURUS PLA" if es_pla_friurus else origen_texto
 
-            if texto_grupo.startswith(('/TIVE', '/TIV', '/PLA', '/PARTI', '/BOI', '/BOL', '/DENPLA', '/DENP', '/DENUNV', '/PROP')) and len(texto_grupo) < 15 and "NO SE" not in texto_grupo:
+            if texto_grupo.startswith(('/TIVE', '/TIV', '/PLA', '/PARTI', '/BOI', '/BOL', '/DENPLA', '/DENP', '/DENUNV', '/PROP', '/RQ')) and len(texto_grupo) < 15 and "NO SE" not in texto_grupo:
                 return
 
             if texto_grupo.strip() == "CMDS" or (texto_grupo.startswith('/') and len(texto_grupo) < 7):
