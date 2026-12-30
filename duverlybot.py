@@ -219,7 +219,7 @@ async def flujo_especial_north(placa, clave_operacion):
             print(f"❌ Error en envío de /tive a North: {e}")
 
 async def flujo_friurus_tive(placa, op_data):
-    """En /tive, Friurus recibe primero /pla (imagen de la placa) y 3
+    """En /tive, Friurus recibe primero /pla (imagen de la placa) y 5
     segundos después /tive."""
     try:
         enviado = await client.send_message(entidad_friurus, f"/pla {placa}")
@@ -228,7 +228,7 @@ async def flujo_friurus_tive(placa, op_data):
         print(f"❌ Error al enviar /pla a Friurus: {e}")
         op_data["motores"]["FRIURUS PLA"] = True
 
-    await asyncio.sleep(3)
+    await asyncio.sleep(5)
 
     try:
         enviado = await client.send_message(entidad_friurus, f"/tive {placa}")
