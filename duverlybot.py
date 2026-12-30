@@ -50,7 +50,7 @@ _TABLA_VERSALITAS = str.maketrans({
     'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
     'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
     'ᴘ': 'p', 'ʀ': 'r', 'ʁ': 'r', 'ᴛ': 't', 'ᴜ': 'u',
-    'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
+    'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z', 'ꜱ': 's',
 })
 
 def normalizar_unicode(texto):
@@ -105,6 +105,14 @@ MOTORES_TIPO_KIMICO = ["KIMICO", "XS DOX VIP"]
 
 USER_NORTH_BOT = "northdatabasicbot"
 
+# Frases con las que North Data, Kimico y XS DOX avisan que no hay TIVE
+PALABRAS_SIN_TIVE = [
+    "NO SE HAN ENCONTRADO", "NOT FOUND", "NO SE ENCONTRO", "NO SE ENCONTRARON", "NO ENCONTRAD",
+    "NO SE HALLARON", "NO SE HALLO", "SIN RESULTADOS", "SIN REGISTROS", "SIN INFORMACI",
+    "NO HAY RESULTADOS", "NO HAY REGISTROS", "NO HAY INFORMACI", "NO CUENTA CON", "NO TIENE TIVE",
+    "NO REGISTRA", "NO DISPONIBLE", "NO FUE EXITOSA", "NO EXISTE", "ERROR",
+]
+
 SESSION_STRING = os.environ.get("SESSION_STRING", None)
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -144,7 +152,6 @@ id_kimico     = None
 id_xsdox      = None
 
 control_operaciones = {}
-north_respondido_exito = {}
 pdf_recibido_por_operacion = {}
 imagenes_procesadas_recientes = []
 
@@ -197,26 +204,6 @@ async def mapear_motores_por_id():
         print(f"🎯 ID North Bot Fijado: {id_north_bot} (@{USER_NORTH_BOT})")
     except Exception as e:
         print(f"⚠️ Alerta North Bot: {e}")
-
-async def flujo_especial_north(placa, clave_operacion):
-    global entidad_north_bot, north_respondido_exito, control_operaciones
-    if not entidad_north_bot: return
-
-    north_respondido_exito[clave_operacion] = False
-    print(f"⏱️ [NORTH DATA] Enviando primer paso /tiv {placa} para {clave_operacion}")
-    try:
-        await client.send_message(entidad_north_bot, f"/tiv {placa}")
-    except Exception as e:
-        print(f"❌ Error al enviar /tiv a North: {e}")
-
-    await asyncio.sleep(30)
-
-    if clave_operacion in control_operaciones:
-        print(f"🔄 [NORTH DATA] Pasaron 30s. Ejecutando segundo paso con /tive {placa}")
-        try:
-            await client.send_message(entidad_north_bot, f"/tive {placa}")
-        except Exception as e:
-            print(f"❌ Error en envío de /tive a North: {e}")
 
 async def flujo_friurus_tive(placa, op_data):
     """En /tive, Friurus recibe primero /pla (imagen de la placa) y 5
@@ -274,8 +261,29 @@ async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
     if not es_primera and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
+def avisar_proveedores_sin_tive(op_data):
+    """Al cerrar un /tive, avisa en un solo mensaje qué proveedores no
+    contestaron nada claro, para que ninguno se quede callado."""
+    lineas = []
+    for motor, listo in op_data["motores"].items():
+        if listo or motor == "FRIURUS PLA" or motor in op_data["con_botones"] or not motor_activo(motor):
+            continue
+        lineas.append(f"⚠️ <b>{motor}</b>: no entregó la TIVE (sin respuesta clara)")
+    if not lineas:
+        return
+    try:
+        bot.send_message(op_data["chat_id"], f"📢 <b>Proveedores sin TIVE</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n" + "\n".join(lineas), parse_mode="HTML")
+    except Exception as e:
+        print(f"⚠️ No se pudo enviar el aviso de proveedores sin TIVE: {e}")
+
+def registrar_sin_tive(clave_operacion, motor):
+    """El proveedor dijo que no hay TIVE: se avisa y se cierra su parte."""
+    op_data = control_operaciones[clave_operacion]
+    bot.send_message(op_data["chat_id"], f"📢 <b>Respuesta de [{motor}]:</b>\n🏁 Placa/Partida: <code>{op_data['placa']}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
+    verificar_y_marcar_respuesta(clave_operacion, motor)
+
 def liberar_operacion_de_memoria(clave_operacion):
-    global control_operaciones, north_respondido_exito, pdf_recibido_por_operacion
+    global control_operaciones, pdf_recibido_por_operacion
     op_sin_respuesta = None
     if clave_operacion in control_operaciones:
         op_data = control_operaciones[clave_operacion]
@@ -289,10 +297,9 @@ def liberar_operacion_de_memoria(clave_operacion):
             except Exception:
                 pass
         del control_operaciones[clave_operacion]
+        if op_data["origen"] == "TIVE":
+            avisar_proveedores_sin_tive(op_data)
         print(f"🧹 [MEMORIA] Operación [{clave_operacion}] liberada.")
-
-    if clave_operacion in north_respondido_exito:
-        del north_respondido_exito[clave_operacion]
 
     if clave_operacion in pdf_recibido_por_operacion:
         del pdf_recibido_por_operacion[clave_operacion]
@@ -303,25 +310,6 @@ def liberar_operacion_de_memoria(clave_operacion):
         iniciar_consulta_ftp(op_sin_respuesta["chat_id"], op_sin_respuesta["message_id"],
                              "partida", op_sin_respuesta["placa"], "Partida SUNARP",
                              aviso="⚠️ Ningún proveedor encontró la TIVE.\n")
-
-async def intento_respaldo_insve(clave_operacion, segundos=40):
-    await asyncio.sleep(segundos)
-    global control_operaciones, entidad_north_bot
-    if clave_operacion not in control_operaciones:
-        return
-    if pdf_recibido_por_operacion.get(clave_operacion):
-        return
-
-    op_data = control_operaciones[clave_operacion]
-    if op_data["origen"] != "TIVE" or not entidad_north_bot:
-        return
-
-    placa = op_data["placa"]
-    print(f"🔁 [TIVE] A los {segundos}s nadie entregó PDF para {placa}. Probando /insve en North Data...")
-    try:
-        await client.send_message(entidad_north_bot, f"/insve {placa}")
-    except Exception as e:
-        print(f"❌ Error al enviar /insve a North: {e}")
 
 async def timeout_seguridad_operacion(clave_operacion, segundos=90):
     global control_operaciones
@@ -411,6 +399,7 @@ def recibir_orden_tive_global(message):
         "chat_id": message.chat.id,
         "message_id": message.message_id,
         "hubo_respuesta": False,
+        "con_botones": set(),   # proveedores que ofrecieron el documento con un botón
         "msg_carga": msg_carga,
         "fotos_north": 0,
         "motores": {
@@ -439,9 +428,8 @@ def recibir_orden_tive_global(message):
             asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/tive {placa}"), loop_principal)
 
     if entidad_north_bot:
-        asyncio.run_coroutine_threadsafe(flujo_especial_north(placa, clave_operacion), loop_principal)
+        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/tive {placa}"), loop_principal)
 
-    asyncio.run_coroutine_threadsafe(intento_respaldo_insve(clave_operacion, 40), loop_principal)
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
 @bot.message_handler(commands=['boleta'])
@@ -491,7 +479,7 @@ def recibir_orden_boleta_global(message):
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_xsdox, f"/boleta {placa}"), loop_principal)
 
     if entidad_north_bot:
-        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/boleta {placa}"), loop_principal)
+        asyncio.run_coroutine_threadsafe(client.send_message(entidad_north_bot, f"/bol {placa}"), loop_principal)
 
     asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
@@ -890,7 +878,7 @@ def arrancar_bot_padre():
 
 # --- CLIENTE ASÍNCRONO TELETHON ---
 async def main():
-    global loop_principal, control_operaciones, north_respondido_exito
+    global loop_principal, control_operaciones
     global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_kimico, id_xsdox
     loop_principal = asyncio.get_running_loop()
 
@@ -898,7 +886,7 @@ async def main():
 
     @client.on(events.NewMessage())
     async def escuchador_global_mensajes(event):
-        global chat_id_hugo, control_operaciones, north_respondido_exito
+        global chat_id_hugo, control_operaciones
         global id_franchesco, id_friurus, id_ghostops, id_north_bot, id_kimico, id_xsdox
 
         chat_actual_id = event.chat_id
@@ -1007,8 +995,6 @@ async def main():
                     nombre_original = attr.file_name
                     break
 
-            if origen_texto == "NORTH DATA":
-                north_respondido_exito[op_encontrada] = True
             pdf_recibido_por_operacion[op_encontrada] = True
 
             ruta = await event.message.download_media(file=nombre_original)
@@ -1049,10 +1035,16 @@ async def main():
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
-            if origen_texto == "NORTH DATA" and comando_origen == "TIVE":
+            if comando_origen == "TIVE" and any(err in caption_normalizada for err in PALABRAS_SIN_TIVE):
+                registrar_sin_tive(op_encontrada, origen_texto)
                 return
 
-            if origen_texto in MOTORES_TIPO_FRANCHESCO and comando_origen in ["TIVE", "BOLETA", "DENUNCIAS"]:
+            # Otras fotos durante /tive (ej. "cargando") no cierran la parte
+            # del proveedor: su PDF todavía puede estar por llegar.
+            if comando_origen == "TIVE" and origen_texto in ["NORTH DATA"] + MOTORES_TIPO_FRANCHESCO:
+                return
+
+            if origen_texto in MOTORES_TIPO_FRANCHESCO and comando_origen in ["BOLETA", "DENUNCIAS"]:
                 verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
@@ -1080,7 +1072,7 @@ async def main():
             # Un texto que responde a /pla no debe cerrar la parte de /tive
             motor_respuesta = "FRIURUS PLA" if es_pla_friurus else origen_texto
 
-            if texto_grupo.startswith(('/TIVE', '/TIV', '/PLA', '/PARTI', '/BOI', '/BOLI', '/BOLETA', '/DENPLA', '/DENP', '/DENUNV', '/PROP')) and len(texto_grupo) < 15 and "NO SE" not in texto_grupo:
+            if texto_grupo.startswith(('/TIVE', '/TIV', '/PLA', '/PARTI', '/BOI', '/BOL', '/DENPLA', '/DENP', '/DENUNV', '/PROP')) and len(texto_grupo) < 15 and "NO SE" not in texto_grupo:
                 return
 
             if texto_grupo.strip() == "CMDS" or (texto_grupo.startswith('/') and len(texto_grupo) < 7):
@@ -1140,6 +1132,11 @@ async def main():
                         return
 
             if origen_texto == "NORTH DATA":
+                if comando_origen == "TIVE":
+                    if any(err in texto_grupo for err in PALABRAS_SIN_TIVE):
+                        registrar_sin_tive(op_encontrada, origen_texto)
+                    return
+
                 es_error_north = any(err in texto_grupo for err in ["NO SE HAN ENCONTRADO DATOS", "NOT FOUND DATA", "NO SE ENCONTRÓ", "NO SE ENCONTRO", "NO SE HALLARON", "SIN RESULTADOS", "ERROR", "NO EXISTE", "NO CUENTA CON TIVE"])
                 if es_error_north:
                     texto_original = normalizar_unicode(event.message.text)
@@ -1155,10 +1152,7 @@ async def main():
 
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_recortado}", parse_mode="HTML")
 
-                    if comando_origen == "TIVE" and not north_respondido_exito.get(op_encontrada):
-                        pass
-                    else:
-                        verificar_y_marcar_respuesta(op_encontrada, origen_texto)
+                    verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                     return
 
                 elif comando_origen == "PLACA":
@@ -1179,6 +1173,8 @@ async def main():
 
             if origen_texto in MOTORES_TIPO_KIMICO:
                 es_error_kimico = any(err in texto_grupo for err in ["NO SE ENCONTRÓ", "NO SE ENCONTRO", "SIN RESULTADOS", "ERROR", "NO EXISTE"])
+                if comando_origen == "TIVE" and any(err in texto_grupo for err in PALABRAS_SIN_TIVE):
+                    es_error_kimico = True
                 msg_carga = control_operaciones[op_encontrada].get("msg_carga")
 
                 if es_error_kimico:
@@ -1233,6 +1229,8 @@ async def main():
                             # Un botón para pedir el documento cuenta como respuesta útil
                             if not es_pla_friurus:
                                 control_operaciones[op_encontrada]["hubo_respuesta"] = True
+                                if comando_origen == "TIVE":
+                                    control_operaciones[op_encontrada]["con_botones"].add(origen_texto)
                             markup_botones.add(*fila_botones)
 
                 mensaje_html = f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_recortado}"
@@ -1241,6 +1239,10 @@ async def main():
                 print(f"⚠️ Respaldo por excepción de formato: {e}")
                 bot.send_message(chat_id_hugo, f"📢 Respuesta de [{origen_texto}]:\n🏁 Placa/Partida: {placa_detectada}\n\n{texto_original}")
 
+            # Si ofreció botones en /tive, se sigue esperando el PDF que se pida
+            op_final = control_operaciones.get(op_encontrada)
+            if op_final and motor_respuesta in op_final.get("con_botones", ()):
+                return
             verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
 
     print("🚀 Sistema multimotor iniciado y en escucha.")
