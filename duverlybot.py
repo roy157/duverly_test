@@ -201,8 +201,9 @@ async def mapear_motores_por_id():
         print(f"⚠️ Alerta North Bot: {e}")
 
 async def flujo_friurus_tive(placa, op_data):
-    """En /tive, Friurus recibe primero /pla (imagen de la placa) y 5
-    segundos después /tive."""
+    """En /tive, Friurus recibe primero /pla (imagen de la placa) y 7
+    segundos después /tive. Si /tive no encuentra nada, se prueba con /tiv
+    (ver reintentar_friurus_tiv)."""
     try:
         enviado = await client.send_message(entidad_friurus, f"/pla {placa}")
         op_data["friurus_pla_id"] = enviado.id
@@ -210,13 +211,19 @@ async def flujo_friurus_tive(placa, op_data):
         print(f"❌ Error al enviar /pla a Friurus: {e}")
         op_data["motores"]["FRIURUS PLA"] = True
 
-    await asyncio.sleep(5)
+    await asyncio.sleep(7)
 
-    try:
-        enviado = await client.send_message(entidad_friurus, f"/tive {placa}")
-        op_data["friurus_tive_id"] = enviado.id
-    except Exception as e:
-        print(f"❌ Error al enviar /tive a Friurus: {e}")
+    op_data["friurus_tive_id"] = await enviar_consulta(op_data, "FRIURUS DATA", entidad_friurus, f"/tive {placa}")
+
+async def reintentar_friurus_tiv(clave_operacion, op_data):
+    """Friurus no encontró con /tive: 7 segundos después (por el anti-spam)
+    se prueba con /tiv."""
+    await asyncio.sleep(7)
+    if control_operaciones.get(clave_operacion) is not op_data or op_data["motores"]["FRIURUS DATA"]:
+        return
+    op_data["friurus_tiv_id"] = await enviar_consulta(op_data, "FRIURUS DATA", entidad_friurus, f"/tiv {op_data['placa']}")
+    if not op_data["friurus_tiv_id"]:
+        registrar_sin_tive(clave_operacion, "FRIURUS DATA")
 
 async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
     """Envía a Mi Bot la imagen de respuesta de /pla, no la de 'cargando'."""
@@ -258,12 +265,15 @@ async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
 
 async def enviar_consulta(op_data, motor, entidad, texto):
     """Envía el comando al proveedor y guarda el id del mensaje, para
-    reconocer sus respuestas aunque no mencionen la placa."""
+    reconocer sus respuestas aunque no mencionen la placa. Devuelve ese id,
+    o None si no se pudo enviar."""
     try:
         enviado = await client.send_message(entidad, texto)
         op_data.setdefault("ids_enviados", {}).setdefault(motor, set()).add(enviado.id)
+        return enviado.id
     except Exception as e:
         print(f"❌ Error al enviar {texto} a {motor}: {e}")
+        return None
 
 def nombre_como_reporte(nombre):
     """DENUNCIA_X.pdf -> REPORTE_X.pdf y DENUNCIAS_X.pdf -> REPORTES_X.pdf,
@@ -378,6 +388,10 @@ async def timeout_seguridad_operacion(clave_operacion, segundos=90):
     # este temporizador no debe cortar la consulta nueva.
     op_original = control_operaciones.get(clave_operacion)
     await asyncio.sleep(segundos)
+    # Si Friurus está en su segundo intento (/tiv), se le da un poco más de tiempo
+    if (op_original and op_original.get("friurus_reintento") and not op_original["motores"]["FRIURUS DATA"]
+            and control_operaciones.get(clave_operacion) is op_original):
+        await asyncio.sleep(30)
     # En /denuncias, si están llegando varios PDF se espera a que terminen (con un tope)
     for _ in range(8 if op_original and op_original["origen"] == "DENUNCIAS" else 0):
         recibidos = sum(op_original.get("docs", {}).values())
@@ -1074,7 +1088,9 @@ async def main():
             if not es_pla_friurus:
                 # Si Friurus no responde citando, se reconoce por la placa en el texto
                 es_pla_friurus = (op_actual["placa"] in texto_plano and "TIVE" not in texto_plano
-                                  and id_respondido != op_actual.get("friurus_tive_id"))
+                                  and not (id_respondido and id_respondido == op_actual.get("friurus_tive_id"))
+                                  # con /tive ya enviado, un "no se encontró" es de /tive, no la imagen
+                                  and not (op_actual.get("friurus_tive_id") and any(p in texto_a_buscar for p in PALABRAS_SIN_TIVE)))
             documento = event.message.document
             tipo_archivo = (documento.mime_type or "") if documento else ""
             if es_pla_friurus:
@@ -1084,6 +1100,31 @@ async def main():
                 if tipo_archivo.startswith("video/"):
                     return  # animación de "cargando"
 
+        # Friurus dice que no hay TIVE: primero se prueba /tiv y solo si
+        # tampoco encuentra se avisa. Los PDF y los mensajes con botones siguen abajo.
+        documento = event.message.document
+        es_pdf = documento and not (documento.mime_type or "").startswith(("video/", "image/"))
+        if (origen_texto == "FRIURUS DATA" and op_actual and op_actual["origen"] == "TIVE"
+                and not es_pla_friurus and not es_pdf and not event.message.reply_markup
+                and not texto_a_buscar.strip().startswith("/") and "ANTI-SPAM" not in texto_a_buscar
+                and any(p in texto_a_buscar for p in PALABRAS_SIN_TIVE)):
+            texto_plano = texto_a_buscar.replace("-", "").replace("_", "").replace(" ", "").replace("|", "")
+            propios = op_actual.get("ids_enviados", {}).get("FRIURUS DATA", ())
+            if id_respondido and id_respondido not in propios and op_actual["placa"] not in texto_plano:
+                return  # le responde a otra persona del grupo
+            if not op_actual.get("friurus_tive_id"):
+                es_pla_friurus = True  # /tive aún no se envía: habla de /pla
+            elif not op_actual.get("friurus_reintento"):
+                op_actual["friurus_reintento"] = True
+                asyncio.run_coroutine_threadsafe(reintentar_friurus_tiv(op_encontrada, op_actual), loop_principal)
+                return
+            elif not op_actual.get("friurus_tiv_id") or id_respondido == op_actual["friurus_tive_id"]:
+                return  # aviso repetido de /tive
+            else:
+                if not op_actual["motores"]["FRIURUS DATA"]:
+                    registrar_sin_tive(op_encontrada, origen_texto)
+                return
+
         # Respuestas de /rq: el PDF sigue abajo; lo demás se resuelve aquí
         if op_actual and op_actual["origen"] == "RQ":
             documento = event.message.document
@@ -1091,8 +1132,18 @@ async def main():
                 procesar_respuesta_rq(op_encontrada, origen_texto, event.message.message)
                 return
 
+        # Las únicas imágenes que se reenvían son la de /pla de Friurus (arriba)
+        # y las de /placa. De las demás solo se aprovecha su texto. Incluye las
+        # imágenes y animaciones enviadas como archivo, que no son PDF.
+        documento = event.message.document
+        tipo_archivo = (documento.mime_type or "") if documento else ""
+        es_video = tipo_archivo.startswith("video/") or tipo_archivo == "application/x-tgsticker"
+        es_imagen = bool(event.message.photo) or tipo_archivo.startswith("image/")
+        origen_op = op_actual["origen"]
+        solo_texto = es_video or (es_imagen and (origen_op == "NOMBRE" or (origen_texto == "XS DOX VIP" and origen_op != "PLACA")))
+
         # Entrega de Documentos (PDF)
-        if event.message.media and event.message.document:
+        if event.message.media and documento and not es_imagen and not es_video:
             nombre_original = "documento.pdf"
             for attr in event.message.document.attributes:
                 if hasattr(attr, 'file_name') and attr.file_name:
@@ -1132,7 +1183,7 @@ async def main():
             return
 
         # Entrega de Fotos
-        elif event.message.media and event.message.photo and origen_texto in ["FRANCHESCO", "FRIURUS DATA", "NORTH DATA", "XS DOX VIP"]:
+        elif event.message.media and es_imagen and not solo_texto and origen_texto in ["FRANCHESCO", "FRIURUS DATA", "NORTH DATA", "XS DOX VIP"]:
             comando_origen = control_operaciones[op_encontrada]["origen"]
             caption_proveedor = event.message.message if event.message.message else ""
 
