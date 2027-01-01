@@ -86,7 +86,7 @@ def filtrar_campos_xsdox(texto):
         campo_escapado = html.escape(campo)
 
         if _limpiar_clave_campo(campo) == "oficina":
-            lineas_filtradas.append(f"<b>· {campo_escapado} : ✅ <code>{valor}</code></b>")
+            lineas_filtradas.append(f"<b>· {campo_escapado} : ✅</b> <code>{valor}</code>")
         else:
             lineas_filtradas.append(f"· {campo_escapado} : <code>{valor}</code>")
     return "\n".join(lineas_filtradas)
@@ -102,6 +102,8 @@ CAMPOS_PLAT = {
     "numerodocumento", "numerodedocumento", "dni", "ruc",
     "fprop", "fechaprop", "fechapropiedad", "fechadepropiedad", "fpropiedad",
 }
+
+CAMPOS_PLAT_DOCUMENTO = {c for c in CAMPOS_PLAT if "doc" in c or c in ("dni", "ruc")}
 
 def filtrar_campos_plat(texto):
     """De la respuesta de /plat de Friurus deja solo placa, partida, oficina,
@@ -125,11 +127,14 @@ def filtrar_campos_plat(texto):
         if not valor:
             continue
         datos += "placa" not in clave
-        campo, valor = html.escape(campo), html.escape(valor)
+        # "46721157 (DNI)": el tipo va fuera para que al tocar se copie solo el número
+        partes = re.match(r'^(.+?)\s*(\([^()]*\))$', valor) if clave in CAMPOS_PLAT_DOCUMENTO else None
+        valor, extra = partes.groups() if partes else (valor, "")
+        campo, valor, extra = html.escape(campo), html.escape(valor), html.escape(f" {extra}" if extra else "")
         if "ofi" in clave or "sede" in clave or clave == "ofregistral":
-            salida.append(f"<b>· {campo} : ✅ <code>{valor}</code></b>")
+            salida.append(f"<b>· {campo} : ✅</b> <code>{valor}</code>")
         else:
-            salida.append(f"· {campo} : <code>{valor}</code>")
+            salida.append(f"· {campo} : <code>{valor}</code>{extra}")
     return "\n".join(salida), datos
 
 TXT_FRANCHESCO = "FRANCHESCO"
