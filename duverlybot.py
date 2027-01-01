@@ -91,6 +91,47 @@ def filtrar_campos_xsdox(texto):
             lineas_filtradas.append(f"· {campo_escapado} : <code>{valor}</code>")
     return "\n".join(lineas_filtradas)
 
+# Los mismos datos de arriba, con los nombres que puede usar Friurus en /plat
+CAMPOS_PLAT = {
+    "placa", "nplaca", "noplaca", "nroplaca", "numeroplaca", "numerodeplaca",
+    "partida", "npartida", "nopartida", "nropartida", "numpartida", "numeropartida", "numerodepartida",
+    "partidaregistral", "npartidaregistral", "nopartidaregistral", "nropartidaregistral",
+    "oficina", "oficinaregistral", "ofregistral", "sede", "sederegistral",
+    "nombre", "nombres", "nombrecompleto", "propietario", "propietarios", "titular", "titulares", "razonsocial",
+    "doc", "documento", "ndoc", "nodoc", "nrodoc", "ndocumento", "nodocumento", "nrodocumento",
+    "numerodocumento", "numerodedocumento", "dni", "ruc",
+    "fprop", "fechaprop", "fechapropiedad", "fechadepropiedad", "fpropiedad",
+}
+
+def filtrar_campos_plat(texto):
+    """De la respuesta de /plat de Friurus deja solo placa, partida, oficina,
+    nombre, documento y fecha de propiedad, con el mismo formato de XS DOX.
+    Devuelve (texto, cantidad de datos sin contar la placa)."""
+    salida, datos = [], 0
+    lineas = [re.sub(r'[`*]|__', '', l).strip() for l in texto.split('\n')]
+    lineas = [l for l in lineas if l]
+    patron = re.compile(r'^\W*(\w.*?)\s*(?:[·•:►»=|\u2190-\u21ff\u2794-\u27be]|->|\s[-–—]\s)[\s>:·•]*(.*)$')
+    for i, linea in enumerate(lineas):
+        match = patron.match(linea)
+        if not match:
+            continue
+        campo = match.group(1).strip(" .[]()")
+        clave = _limpiar_clave_campo(campo).rstrip("0123456789")  # "PROPIETARIO 1"
+        if clave not in CAMPOS_PLAT:
+            continue
+        valor = match.group(2).strip()
+        if not valor and i + 1 < len(lineas) and not patron.match(lineas[i + 1]):
+            valor = lineas[i + 1].strip(" -•·")  # el valor vino en la línea siguiente
+        if not valor:
+            continue
+        datos += "placa" not in clave
+        campo, valor = html.escape(campo), html.escape(valor)
+        if "ofi" in clave or "sede" in clave or clave == "ofregistral":
+            salida.append(f"<b>· {campo} : ✅ <code>{valor}</code></b>")
+        else:
+            salida.append(f"· {campo} : <code>{valor}</code>")
+    return "\n".join(salida), datos
+
 TXT_FRANCHESCO = "FRANCHESCO"
 TXT_FRIURUS    = "FRIURUS"   # grupo "FRIURUS DATA" (se ignora el emoji del nombre)
 # Proveedores que funcionan igual que Franchesco (mismos comandos y mismo filtrado)
@@ -201,14 +242,14 @@ async def mapear_motores_por_id():
         print(f"⚠️ Alerta North Bot: {e}")
 
 async def flujo_friurus_tive(placa, op_data):
-    """En /tive, Friurus recibe primero /pla (imagen de la placa) y 7
+    """En /tive, Friurus recibe primero /plat (datos de la placa) y 7
     segundos después /tive. Si /tive no encuentra nada, se prueba con /tiv
     (ver reintentar_friurus_tiv)."""
     try:
-        enviado = await client.send_message(entidad_friurus, f"/pla {placa}")
+        enviado = await client.send_message(entidad_friurus, f"/plat {placa}")
         op_data["friurus_pla_id"] = enviado.id
     except Exception as e:
-        print(f"❌ Error al enviar /pla a Friurus: {e}")
+        print(f"❌ Error al enviar /plat a Friurus: {e}")
         op_data["motores"]["FRIURUS PLA"] = True
 
     await asyncio.sleep(7)
@@ -225,42 +266,35 @@ async def reintentar_friurus_tiv(clave_operacion, op_data):
     if not op_data["friurus_tiv_id"]:
         registrar_sin_tive(clave_operacion, "FRIURUS DATA")
 
-async def entregar_imagen_pla_friurus(mensaje, clave_operacion, op_data):
-    """Envía a Mi Bot la imagen de respuesta de /pla, no la de 'cargando'."""
-    if op_data["motores"].get("FRIURUS PLA"):
-        return  # ya se entregó
-
-    caption = normalizar_unicode(mensaje.message or "").upper()
-    palabras_carga = ["CARGANDO", "BUSCANDO", "PROCESANDO", "ESPERE", "ESPERA", "CONSULTANDO", "UN MOMENTO", "OBTENIENDO", "SOLICITUD RECIBIDA"]
-    es_carga = any(p in caption for p in palabras_carga)
-    es_primera = not op_data.get("friurus_pla_fotos")
-    op_data["friurus_pla_fotos"] = op_data.get("friurus_pla_fotos", 0) + 1
-    if es_carga:
+def procesar_plat_friurus(clave_operacion, op_data, texto):
+    """Respuesta de /plat en Friurus: envía a Mi Bot los datos de la placa."""
+    texto = normalizar_unicode(texto or "").strip()
+    texto_norm = texto.upper()
+    if not texto or texto.startswith("/") or op_data["motores"].get("FRIURUS PLA"):
         return
 
-    if es_primera:
-        # Primera imagen sin texto de carga: puede ser la de "cargando".
-        # Se espera por si llega la segunda; si no llega, se envía esta.
-        await asyncio.sleep(10)
-        if op_data["friurus_pla_fotos"] > 1:
+    campos, datos = filtrar_campos_plat(texto)
+    carga = ["CARGANDO", "BUSCANDO", "PROCESANDO", "ESPERE", "ESPERA", "CONSULTANDO", "UN MOMENTO", "OBTENIENDO", "SOLICITUD RECIBIDA"]
+    cerrar = True
+    if datos:
+        cuerpo = campos
+    elif "ANTI-SPAM" in texto_norm:
+        cuerpo = "⏳ Anti-Spam activo: no entregó los datos de la placa (/plat)."
+    elif any(p in texto_norm for p in PALABRAS_SIN_TIVE):
+        cuerpo = "❌ No se encontró información de la placa (/plat)."
+    elif any(p in texto_norm for p in carga):
+        return
+    else:
+        # Formato no reconocido: se envía completo para no perder los datos
+        lineas = [l for l in texto.split('\n') if "CONSULTADO POR" not in l.upper() and "CREDITOS" not in l.upper()]
+        cuerpo, cerrar = html.escape("\n".join(lineas).strip()[:3500]), False
+        if not cuerpo or cuerpo in op_data.setdefault("plat_enviados", set()):
             return
+        op_data["plat_enviados"].add(cuerpo)
 
-    ruta = None
-    try:
-        ruta = await mensaje.download_media(file=f"{op_data['placa']}_pla_{mensaje.id}.jpg")
-        with open(ruta, 'rb') as foto:
-            bot.send_photo(op_data["chat_id"], foto,
-                           caption=f"📸 <b>Placa (FRIURUS DATA):</b> <code>{op_data['placa']}</code>",
-                           parse_mode="HTML")
-    except Exception as e:
-        print(f"❌ Error al enviar imagen /pla de Friurus: {e}")
-    finally:
-        if ruta and os.path.exists(ruta):
-            try: os.remove(ruta)
-            except Exception: pass
-
-    # Si fue la primera, se sigue atento por si la segunda llega más tarde
-    if not es_primera and control_operaciones.get(clave_operacion) is op_data:
+    op_data["plat_respondio"] = True
+    bot.send_message(op_data["chat_id"], f"📢 <b>Respuesta de [FRIURUS DATA]:</b>\n🏁 Placa/Partida: <code>{op_data['placa']}</code>\n\n{cuerpo}", parse_mode="HTML")
+    if cerrar and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
 async def enviar_consulta(op_data, motor, entidad, texto):
@@ -338,6 +372,8 @@ def avisar_proveedores_sin_tive(op_data):
         if listo or motor == "FRIURUS PLA" or motor in op_data["con_botones"] or motor in op_data.get("docs", {}) or not motor_activo(motor):
             continue
         lineas.append(f"⚠️ <b>{motor}</b>: no entregó la TIVE (sin respuesta clara)")
+    if motor_activo("FRIURUS PLA") and not op_data["motores"]["FRIURUS PLA"] and not op_data.get("plat_respondio"):
+        lineas.append("⚠️ <b>FRIURUS (/plat)</b>: no respondió con los datos de la placa")
     if not lineas:
         return
     try:
@@ -488,7 +524,7 @@ def recibir_orden_tive_global(message):
             "DF VIP": False,
             "FRANCHESCO": False,
             "FRIURUS DATA": False,
-            "FRIURUS PLA": False,   # imagen de /pla en Friurus
+            "FRIURUS PLA": False,   # datos de /plat en Friurus
             "NORTH DATA": False,
             "XS DOX VIP": False
         }
@@ -1002,7 +1038,7 @@ async def main():
                 if hasattr(attr, 'file_name') and attr.file_name:
                     texto_a_buscar += " " + attr.file_name.upper()
 
-        # ¿Es la respuesta directa al /pla que se envió a Friurus?
+        # ¿Es la respuesta directa al /plat que se envió a Friurus?
         es_pla_friurus = False
         id_respondido = event.message.reply_to_msg_id
         if origen_texto == "FRIURUS DATA" and id_respondido:
@@ -1079,41 +1115,39 @@ async def main():
                 print(f"ℹ️ [{origen_texto}] Imagen/archivo ignorado: no menciona la placa ni responde a una consulta.")
             return
 
-        # Imagen de /pla en Friurus (durante /tive)
         op_actual = control_operaciones.get(op_encontrada)
         if op_actual and id_album:
             op_actual.setdefault("albumes", set()).add((origen_texto, id_album))
-        if origen_texto == "FRIURUS DATA" and op_actual and op_actual["origen"] == "TIVE" and event.message.media:
+
+        # Datos de /plat en Friurus (durante /tive)
+        documento = event.message.document
+        es_pdf = documento and not (documento.mime_type or "").startswith(("video/", "image/"))
+        if origen_texto == "FRIURUS DATA" and op_actual and op_actual["origen"] == "TIVE" and not es_pdf:
             texto_plano = texto_a_buscar.replace("-", "").replace("_", "").replace(" ", "").replace("|", "")
-            if not es_pla_friurus:
-                # Si Friurus no responde citando, se reconoce por la placa en el texto
-                es_pla_friurus = (op_actual["placa"] in texto_plano and "TIVE" not in texto_plano
-                                  and not (id_respondido and id_respondido == op_actual.get("friurus_tive_id"))
-                                  # con /tive ya enviado, un "no se encontró" es de /tive, no la imagen
-                                  and not (op_actual.get("friurus_tive_id") and any(p in texto_a_buscar for p in PALABRAS_SIN_TIVE)))
-            documento = event.message.document
-            tipo_archivo = (documento.mime_type or "") if documento else ""
+            propios = op_actual.get("ids_enviados", {}).get("FRIURUS DATA", ())
+            if not es_pla_friurus and not op_actual["motores"]["FRIURUS PLA"]:
+                # Si Friurus no responde citando, se reconoce por el contenido. Con
+                # /tive ya enviado, un "no se encontró" o anti-spam es de /tive.
+                es_pla_friurus = (id_respondido not in propios and not event.message.reply_markup
+                                  and "TIVE" not in texto_a_buscar
+                                  and (not id_respondido or op_actual["placa"] in texto_plano)
+                                  and (not op_actual.get("friurus_tive_id")
+                                       or not any(p in texto_a_buscar for p in PALABRAS_SIN_TIVE + ["ANTI-SPAM"])
+                                       or filtrar_campos_plat(texto_a_buscar)[1] > 0))
             if es_pla_friurus:
-                if event.message.photo or tipo_archivo.startswith("image/"):
-                    await entregar_imagen_pla_friurus(event.message, op_encontrada, op_actual)
-                    return
-                if tipo_archivo.startswith("video/"):
-                    return  # animación de "cargando"
+                procesar_plat_friurus(op_encontrada, op_actual, event.message.message)
+                return
 
         # Friurus dice que no hay TIVE: primero se prueba /tiv y solo si
         # tampoco encuentra se avisa. Los PDF y los mensajes con botones siguen abajo.
-        documento = event.message.document
-        es_pdf = documento and not (documento.mime_type or "").startswith(("video/", "image/"))
         if (origen_texto == "FRIURUS DATA" and op_actual and op_actual["origen"] == "TIVE"
-                and not es_pla_friurus and not es_pdf and not event.message.reply_markup
+                and not es_pdf and not event.message.reply_markup
                 and not texto_a_buscar.strip().startswith("/") and "ANTI-SPAM" not in texto_a_buscar
                 and any(p in texto_a_buscar for p in PALABRAS_SIN_TIVE)):
-            texto_plano = texto_a_buscar.replace("-", "").replace("_", "").replace(" ", "").replace("|", "")
-            propios = op_actual.get("ids_enviados", {}).get("FRIURUS DATA", ())
             if id_respondido and id_respondido not in propios and op_actual["placa"] not in texto_plano:
                 return  # le responde a otra persona del grupo
             if not op_actual.get("friurus_tive_id"):
-                es_pla_friurus = True  # /tive aún no se envía: habla de /pla
+                return  # /tive aún no se envía: habla de /plat
             elif not op_actual.get("friurus_reintento"):
                 op_actual["friurus_reintento"] = True
                 asyncio.run_coroutine_threadsafe(reintentar_friurus_tiv(op_encontrada, op_actual), loop_principal)
@@ -1132,8 +1166,7 @@ async def main():
                 procesar_respuesta_rq(op_encontrada, origen_texto, event.message.message)
                 return
 
-        # Las únicas imágenes que se reenvían son la de /pla de Friurus (arriba)
-        # y las de /placa. De las demás solo se aprovecha su texto. Incluye las
+        # Las únicas imágenes que se reenvían son las de /placa. De las demás solo se aprovecha su texto. Incluye las
         # imágenes y animaciones enviadas como archivo, que no son PDF.
         documento = event.message.document
         tipo_archivo = (documento.mime_type or "") if documento else ""
@@ -1245,8 +1278,7 @@ async def main():
         # Entrega de Texto
         elif event.message.text:
             texto_grupo = normalizar_unicode(event.message.text).upper()
-            # Un texto que responde a /pla no debe cerrar la parte de /tive
-            motor_respuesta = "FRIURUS PLA" if es_pla_friurus else origen_texto
+            motor_respuesta = origen_texto
 
             if texto_grupo.startswith(('/TIVE', '/TIV', '/PLA', '/PARTI', '/BOI', '/BOL', '/DENPLA', '/DENP', '/DENUNV', '/PROP', '/RQ')) and len(texto_grupo) < 15 and "NO SE" not in texto_grupo:
                 return
@@ -1273,7 +1305,7 @@ async def main():
                             try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                             except Exception: pass
 
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información{' de la placa (/pla)' if es_pla_friurus else ''}.", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
                     if motor_respuesta in op_actual.get("docs", {}):
                         return  # ya mandó algún PDF: se cierra solo cuando deje de enviar
                     verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
@@ -1402,10 +1434,9 @@ async def main():
                                     fila_botones.append(InlineKeyboardButton(text=button.text, callback_data=callback_compuesto))
                         if fila_botones:
                             # Un botón para pedir el documento cuenta como respuesta útil
-                            if not es_pla_friurus:
-                                control_operaciones[op_encontrada]["hubo_respuesta"] = True
-                                if comando_origen == "TIVE":
-                                    control_operaciones[op_encontrada]["con_botones"].add(origen_texto)
+                            control_operaciones[op_encontrada]["hubo_respuesta"] = True
+                            if comando_origen == "TIVE":
+                                control_operaciones[op_encontrada]["con_botones"].add(origen_texto)
                             markup_botones.add(*fila_botones)
 
                 mensaje_html = f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_recortado}"
@@ -1422,6 +1453,16 @@ async def main():
             if comando_origen in ["BOLETA", "DENUNCIAS", "PARTIDADNI"]:
                 return
             verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
+
+    # Friurus puede editar su mensaje de "cargando" para poner ahí los datos
+    @client.on(events.MessageEdited())
+    async def escuchador_ediciones_plat(event):
+        if not id_friurus or event.chat_id != id_friurus or not event.message.reply_to_msg_id:
+            return
+        for clave, op_data in list(control_operaciones.items()):
+            if op_data.get("friurus_pla_id") == event.message.reply_to_msg_id:
+                procesar_plat_friurus(clave, op_data, event.message.message)
+                return
 
     print("🚀 Sistema multimotor iniciado y en escucha.")
     await client.run_until_disconnected()
