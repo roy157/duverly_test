@@ -101,15 +101,19 @@ CAMPOS_PLAT = {
     "doc", "documento", "ndoc", "nodoc", "nrodoc", "ndocumento", "nodocumento", "nrodocumento",
     "numerodocumento", "numerodedocumento", "dni", "ruc",
     "fprop", "fechaprop", "fechapropiedad", "fechadepropiedad", "fpropiedad",
+    "ano", "anofab", "anofabricacion", "anodefabricacion", "anomod", "anomodelo", "anodemodelo", "anodelmodelo",
+    "anofabmod", "anofabricacionmodelo", "anomodelofabricacion",
 }
 
 CAMPOS_PLAT_DOCUMENTO = {c for c in CAMPOS_PLAT if "doc" in c or c in ("dni", "ruc")}
 
 def filtrar_campos_plat(texto):
     """De la respuesta de /plat de Friurus deja solo placa, partida, oficina,
-    nombre, documento y fecha de propiedad, con el mismo formato de XS DOX.
+    año, nombre, documento y fecha de propiedad, con el mismo formato de XS DOX.
     Devuelve (texto, cantidad de datos sin contar la placa)."""
     salida, datos = [], 0
+    # NFC: vuelve a unir la "Ñ" y las tildes, para que se copien bien
+    texto = unicodedata.normalize('NFC', texto)
     lineas = [re.sub(r'[`*]|__', '', l).strip() for l in texto.split('\n')]
     lineas = [l for l in lineas if l]
     patron = re.compile(r'^\W*(\w.*?)\s*(?:[·•:►»=|\u2190-\u21ff\u2794-\u27be]|->|\s[-–—]\s)[\s>:·•]*(.*)$')
